@@ -568,15 +568,14 @@ DWORD read_efivar_win(LPCTSTR name, LPCTSTR uuid, PVOID buffer, DWORD size)
     return len;
 }
 
-DWORD write_efivar_win(LPCTSTR name, LPCTSTR uuid, PVOID buffer, DWORD size)
+bool write_efivar_win(LPCTSTR name, LPCTSTR uuid, PVOID buffer, DWORD size)
 {
-    DWORD len = SetFirmwareEnvironmentVariable(name, uuid, buffer, size);
-    if (len == 0)
+    if (SetFirmwareEnvironmentVariable(name, uuid, buffer, size))
     {
-        DWORD errorCode = GetLastError();
-        // std::cerr << "Error writing : code " << errorCode << "\n";
+        return true;
     }
-    return len;
+    // Deleting a variable (size 0) that does not exist is not an error
+    return size == 0 && GetLastError() == ERROR_ENVVAR_NOT_FOUND;
 }
 
 #define EFIVAR_BUFFER_SIZE 4096
@@ -645,7 +644,7 @@ QByteArray qefi_get_variable(QUuid uuid, QString name)
     return value;
 }
 
-void qefi_set_variable_uint16(QUuid uuid, QString name, quint16 value)
+bool qefi_set_variable_uint16(QUuid uuid, QString name, quint16 value)
 {
 #ifdef UNICODE
     std::wstring std_name = name.toStdWString();
@@ -662,10 +661,10 @@ void qefi_set_variable_uint16(QUuid uuid, QString name, quint16 value)
     quint16 *p = (quint16 *)buffer;
     *p = qToLittleEndian<quint16>(value);
 
-    write_efivar_win(c_name, c_uuid, (PVOID)buffer, 2);
+    return write_efivar_win(c_name, c_uuid, (PVOID)buffer, 2);
 }
 
-void qefi_set_variable(QUuid uuid, QString name, QByteArray value)
+bool qefi_set_variable(QUuid uuid, QString name, QByteArray value)
 {
 #ifdef UNICODE
     std::wstring std_name = name.toStdWString();
@@ -677,7 +676,7 @@ void qefi_set_variable(QUuid uuid, QString name, QByteArray value)
     LPCTSTR c_name = std_name.c_str();
     LPCTSTR c_uuid = std_uuid.c_str();
 
-    write_efivar_win(c_name, c_uuid, (PVOID)value.data(), value.size());
+    return write_efivar_win(c_name, c_uuid, (PVOID)value.data(), value.size());
 }
 
 #else
@@ -705,6 +704,7 @@ extern "C" {
 // Use FreeBSD system-level libefivar
 #include <efivar.h>
 }
+#include <cerrno>
 #include <iostream>
 
 int qefivar_variables_supported(void)
@@ -793,6 +793,11 @@ static int qefivar_set_variable(const QUuid &uuid, const QString &name, uint8_t 
 
     if (return_code < 0)
     {
+        // Deleting a variable that does not exist is not an error
+        if (data_size == 0 && errno == ENOENT)
+        {
+            return 0;
+        }
         return return_code;
     }
 
@@ -801,6 +806,7 @@ static int qefivar_set_variable(const QUuid &uuid, const QString &name, uint8_t 
 
 #else
 extern "C" {
+#include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -919,68 +925,77 @@ static int inline qefivar_get_variable(QUuid &guid, QString &name, uint8_t **dat
 static int
 qefivar_efivarfs_del_variable(const QUuid &guid, const QString &name)
 {
-    const QString &rawPath = make_efivarfs_path(guid, name);
-    const char *path = rawPath.toLocal8Bit().constData();
+    // Keep the encoded path alive as long as its data is used
+    const QByteArray path = make_efivarfs_path(guid, name).toLocal8Bit();
 
-    int rc = unlink(path);
-
-    typeof(errno) errno_value = errno;
-    errno = errno_value;
-
-    return rc;
+    // Deleting a variable that does not exist is not an error
+    if (unlink(path.constData()) < 0 && errno != ENOENT)
+        return -1;
+    return 0;
 }
 
 static int
 qefivar_efivarfs_set_variable(const QUuid &guid, const QString &name, uint8_t *data,
     size_t data_size, uint32_t attributes, mode_t mode)
 {
-    QByteArray buf((qsizetype)(sizeof (attributes) + data_size), (char)0);
-    __typeof__(errno) errno_value;
-    int ret = -1;
-    int fd = -1;
-    int flags = 0;
-    char *flagstr;
-    int rc;
-
     if (name.size() > 1024) {
         errno = EINVAL;
-        // efi_error("name too long (%zu of 1024)", name.size());
         return -1;
     }
 
     if (data_size > (size_t)-1 - sizeof (attributes)) {
         errno = EOVERFLOW;
-        // efi_error("data_size too large (%zu)", data_size);
         return -1;
     }
 
-    const QString &rawPath = make_efivarfs_path(guid, name);
-    const char *path = rawPath.toLocal8Bit().constData();
+    // Setting an empty value means deleting the variable
+    if (data_size == 0)
+        return qefivar_efivarfs_del_variable(guid, name);
 
-    if (!access(path, F_OK) && !(attributes & EFI_VARIABLE_APPEND_WRITE)) {
-        rc = qefivar_efivarfs_del_variable(guid, name);
-        if (rc < 0)
-            goto err;
+    // Keep the encoded path alive as long as its data is used
+    const QByteArray path = make_efivarfs_path(guid, name).toLocal8Bit();
+
+    // Overwrite an existing variable in place: efivarfs replaces the whole
+    // value in one write() and leaves the old one untouched on failure.
+    // Deleting it first would lose it if the write fails.
+    bool created = false;
+    int fd = open(path.constData(), O_RDWR);
+    if (fd < 0 && errno == ENOENT) {
+        fd = open(path.constData(), O_WRONLY|O_CREAT|O_EXCL, mode);
+        created = fd >= 0;
     }
-
-    fd = open(path, O_WRONLY|O_CREAT, mode);
     if (fd < 0)
-        goto err;
+        return -1;
 
-    memcpy(buf.data(), &attributes, sizeof (attributes));
-    memcpy(buf.data() + sizeof (attributes), data, data_size);
-    rc = write(fd, buf.data(), sizeof (attributes) + data_size);
-    if (rc >= 0) {
-        ret = 0;
-    } else {
-        unlink(path);
+    if (!created) {
+        // The firmware refuses to change the attributes of an existing variable
+        uint32_t current_attributes;
+        if (pread(fd, &current_attributes, sizeof (current_attributes), 0)
+                == (ssize_t)sizeof (current_attributes))
+            attributes = current_attributes;
     }
-err:
-    errno_value = errno;
 
-    if (fd >= 0)
-        close(fd);
+    QByteArray buf((const char *)&attributes, sizeof (attributes));
+    buf.append((const char *)data, data_size);
 
+    int ret = -1;
+    const ssize_t written = write(fd, buf.constData(), buf.size());
+    if (written == (ssize_t)buf.size()) {
+        ret = 0;
+
+        // efivarfs already has the right size here, but a regular file
+        // (see EFIVARFS_PATH) keeps the tail of a longer old value
+        struct stat st;
+        if (fstat(fd, &st) == 0 && st.st_size > (off_t)buf.size())
+            ret = ftruncate(fd, buf.size());
+    } else if (written >= 0) {
+        errno = EIO;
+    }
+
+    const int errno_value = errno;
+    close(fd);
+    if (ret != 0 && created)
+        unlink(path.constData());
     errno = errno_value;
     return ret;
 }
@@ -1070,7 +1085,7 @@ const uint32_t default_write_attribute = EFI_VARIABLE_NON_VOLATILE |
                                          EFI_VARIABLE_BOOTSERVICE_ACCESS |
                                          EFI_VARIABLE_RUNTIME_ACCESS;
 
-void qefi_set_variable_uint16(QUuid uuid, QString name, quint16 value)
+bool qefi_set_variable_uint16(QUuid uuid, QString name, quint16 value)
 {
     int return_code;
 
@@ -1080,10 +1095,10 @@ void qefi_set_variable_uint16(QUuid uuid, QString name, quint16 value)
                                              default_write_attribute,
                                              0644);
 
-    // TODO: Detect return code
+    return return_code == 0;
 }
 
-void qefi_set_variable(QUuid uuid, QString name, QByteArray value)
+bool qefi_set_variable(QUuid uuid, QString name, QByteArray value)
 {
     int return_code;
 
@@ -1091,7 +1106,7 @@ void qefi_set_variable(QUuid uuid, QString name, QByteArray value)
                                              default_write_attribute,
                                              0644);
 
-    // TODO: Detect return code
+    return return_code == 0;
 }
 #endif
 #else   // APP Data based backend
@@ -1171,7 +1186,7 @@ QByteArray qefi_get_variable(QUuid uuid, QString name)
     return data;
 }
 
-void qefi_set_variable_uint16(QUuid uuid, QString name, quint16 value)
+bool qefi_set_variable_uint16(QUuid uuid, QString name, quint16 value)
 {
     QString dir;
     if (dummy_backend_get_dir(dir)) {
@@ -1184,13 +1199,13 @@ void qefi_set_variable_uint16(QUuid uuid, QString name, quint16 value)
         data.append((const char)(value >> 8));
         qDebug() << filename;
         QFile file(filename);
-        file.open(QIODevice::WriteOnly);
-        file.write(data);
-        file.close();
+        if (!file.open(QIODevice::WriteOnly)) return false;
+        return file.write(data) == data.size() && file.flush();
     }
+    return false;
 }
 
-void qefi_set_variable(QUuid uuid, QString name, QByteArray value)
+bool qefi_set_variable(QUuid uuid, QString name, QByteArray value)
 {
     QString dir;
     if (dummy_backend_get_dir(dir)) {
@@ -1200,10 +1215,10 @@ void qefi_set_variable(QUuid uuid, QString name, QByteArray value)
 
         qDebug() << filename;
         QFile file(filename);
-        file.open(QIODevice::WriteOnly);
-        file.write(value);
-        file.close();
+        if (!file.open(QIODevice::WriteOnly)) return false;
+        return file.write(value) == value.size() && file.flush();
     }
+    return false;
 }
 #endif
 
